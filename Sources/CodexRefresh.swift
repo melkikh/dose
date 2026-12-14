@@ -13,10 +13,10 @@ enum RefreshError: LocalizedError {
     }
 }
 
-func refreshErrorMessage(_ error: Error) -> String {
+func refreshErrorMessage(_ error: Error, client: Client = .codex) -> String {
     if let known = error as? RefreshError, let message = known.errorDescription { return message }
     let detail = error as NSError
-    return "Could not refresh through Codex (\(detail.domain), code \(detail.code))."
+    return "Could not refresh through \(client.rawValue) (\(detail.domain), code \(detail.code))."
 }
 
 enum CodexRefresh {

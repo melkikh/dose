@@ -1,6 +1,5 @@
 import Foundation
 import Darwin
-import SQLite3
 
 struct Limit: Identifiable {
     let id: String
@@ -9,7 +8,13 @@ struct Limit: Identifiable {
     let minutes: Double
     let reset: Date?
     let observed: Date
+    var client: Client = .codex
+    var modelScope: String? = nil
+    var primaryGroup = true
     var remaining: Double { max(0, min(100, 100 - used)) }
+    func amountLabel(_ now: Date) -> String {
+        expired(now) ? "Expired" : "\(Int(remaining))% left"
+    }
     func expired(_ now: Date) -> Bool { reset.map { $0 <= now } ?? false }
     func stale(_ now: Date) -> Bool { now.timeIntervalSince(observed) > 3600 || expired(now) }
     func countdown(_ now: Date) -> String {
@@ -32,7 +37,7 @@ func parseLimits(_ object: [String: Any], at date: Date) -> [Limit] {
         let minutes = (w["window_minutes"] ?? w["windowDurationMins"]) as? Double ?? 0
         let timestamp = (w["resets_at"] ?? w["resetsAt"]) as? Double
         return Limit(id: id + ":" + slot, name: name, used: used, minutes: minutes,
-                     reset: timestamp.map(Date.init(timeIntervalSince1970:)), observed: date)
+                     reset: timestamp.map(Date.init(timeIntervalSince1970:)), observed: date, primaryGroup: id == "codex" || id.hasPrefix("codex:"))
     }
 }
 
@@ -40,6 +45,7 @@ struct ResetCredit {
     let title: String
     let status: String
     let expiresAt: Date?
+    var quantity: Int = 1
 }
 
 struct ResetCredits {
@@ -71,9 +77,9 @@ func parseResetCredits(_ value: Any?, at observed: Date) -> ResetCredits? {
 }
 
 struct AccountUsage {
-    let limits: [Limit]
-    let resetCredits: ResetCredits?
-    let checkedAt: Date
+    var limits: [Limit] = []
+    var resetCredits: ResetCredits?
+    var checkedAt: Date?
 }
 
 struct Usage {
@@ -100,14 +106,25 @@ struct UsageEvent {
     let session: String
     let date: Date
     let usage: Usage
+    var client: Client = .codex
+    var tone: Intensity = .unknown
 }
 struct SessionUsage: Identifiable {
-    let id: String
+    var id: String { client.rawValue + ":" + session }
+    let client: Client
+    let session: String
+    var stripes: [Stripe]
     let name: String
     let usage: Usage
 }
+extension Array where Element == SessionUsage {
+    func tokens(for client: Client) -> Int64 {
+        reduce(0) { $0 + ($1.client == client ? $1.usage.total : 0) }
+    }
+}
 struct Snapshot {
-    var limits: [Limit] = []
+    var accounts = [Client: AccountUsage]()
+    var limits: [Limit] { accounts.values.flatMap(\.limits).sorted { $0.id < $1.id } }
     var day: [SessionUsage] = []
     var week: [SessionUsage] = []
     var fileCount = 0
@@ -119,6 +136,9 @@ final class Journal {
     var offset: UInt64 = 0
     var pending = Data()
     var session: String
+    var titles = [String: String]()
+    var model: String?
+    var effort: String?
     var modern = [UsageEvent]()
     var legacy = [UsageEvent]()
     var hasModern = false
@@ -135,8 +155,8 @@ final class Journal {
         guard let s = value as? String else { return nil }
         return fractional.date(from: s) ?? plain.date(from: s)
     }
-    private static let needles = ["\"token_count\"", "\"token_usage_record\"", "\"session_meta\""].map { Data($0.utf8) }
-    func consume(_ line: Data, cutoff: Date) {
+    private static let needles = ["\"token_count\"", "\"token_usage_record\"", "\"session_meta\"", "\"turn_context\""].map { Data($0.utf8) }
+    func consumeCodex(_ line: Data, cutoff: Date) {
         // Skip transcript bodies before JSON parsing; retain numeric telemetry only.
         guard Self.needles.contains(where: { candidate in line.withUnsafeBytes { bytes in candidate.withUnsafeBytes { needle in
             guard let base = bytes.baseAddress, let target = needle.baseAddress else { return false }
@@ -146,13 +166,19 @@ final class Journal {
         guard let p = x["payload"] as? [String: Any] else { return }
         let kind = x["type"] as? String
         if kind == "session_meta" { session = p["id"] as? String ?? session; return }
+        if kind == "turn_context" {
+            model = p["model"] as? String
+            effort = p["effort"] as? String ?? p["reasoning_effort"] as? String
+            return
+        }
+        let tone = Intensity(model: p["model"] as? String ?? model, effort: p["reasoning_effort"] as? String ?? effort)
         guard let at = date(x["timestamp"]) else { return }
         if kind == "token_usage_record" {
             hasModern = true
             guard at >= cutoff, let u = p["usage"] as? [String: Any] else { return }
             let response = p["response_id"] as? String
             let key = response ?? "\(session):\(x["ordinal"] ?? 0):\(x["timestamp"] ?? "")"
-            modern.append(UsageEvent(key: key, session: p["session_id"] as? String ?? session, date: at, usage: Usage(u)))
+            modern.append(UsageEvent(key: key, session: p["session_id"] as? String ?? session, date: at, usage: Usage(u), tone: tone))
         } else if kind == "event_msg", p["type"] as? String == "token_count" {
             if let rate = p["rate_limits"] as? [String: Any] {
                 for limit in parseLimits(rate, at: at) where limits[limit.id].map({ $0.observed <= at }) ?? true { limits[limit.id] = limit }
@@ -162,11 +188,41 @@ final class Journal {
             let delta = cumulative.delta(from: previous)
             previous = cumulative
             if at >= cutoff && delta.total > 0 {
-                legacy.append(UsageEvent(key: "\(session):\(x["timestamp"] ?? ""):\(cumulative.total)", session: session, date: at, usage: delta))
+                legacy.append(UsageEvent(key: "\(session):\(x["timestamp"] ?? ""):\(cumulative.total)", session: session, date: at, usage: delta, tone: tone))
             }
         }
     }
-    func read(_ url: URL, cutoff: Date) throws {
+    private struct ClaudeRow: Decodable {
+        struct Message: Decodable {
+            struct Counts: Decodable {
+                let input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens: Int64?
+            }
+            let id, model: String?
+            let usage: Counts?
+        }
+        let type: String
+        let timestamp, sessionId, customTitle, aiTitle, requestId, uuid, effort: String?
+        let message: Message?
+    }
+    private let decoder = JSONDecoder()
+    func consumeClaude(_ line: Data, cutoff: Date) {
+        // Decode only metadata. The message content and tool inputs have no representation here.
+        guard let row = try? decoder.decode(ClaudeRow.self, from: line) else { malformed += 1; return }
+        let chat = row.sessionId ?? session
+        if row.type == "custom-title", let title = row.customTitle { titles[chat] = title }
+        if row.type == "ai-title", titles[chat] == nil { titles[chat] = row.aiTitle }
+        guard row.type == "assistant", let at = date(row.timestamp), at >= cutoff,
+              let msg = row.message, let u = msg.usage, let key = msg.id ?? row.requestId ?? row.uuid else { return }
+        var usage = Usage()
+        usage.cached = max(0, u.cache_read_input_tokens ?? 0)
+        usage.input = max(0, u.input_tokens ?? 0) + max(0, u.cache_creation_input_tokens ?? 0) + usage.cached
+        usage.output = max(0, u.output_tokens ?? 0)
+        guard usage.total > 0 else { return }
+        modern.append(UsageEvent(key: key, session: chat, date: at, usage: usage, client: .claude,
+                                 tone: Intensity(model: msg.model, effort: row.effort)))
+        hasModern = true
+    }
+    func read(_ url: URL, cutoff: Date, consume: (Data, Date) -> Void) throws {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         try handle.seek(toOffset: offset)
@@ -187,7 +243,7 @@ final class Journal {
                 return positions
             }
             for end in ends {
-                consume(pending[start..<end], cutoff: cutoff)
+                consume(pending[start..<end], cutoff)
                 start = end + 1
             }
             if start > pending.startIndex { pending = Data(pending[start...]) }
@@ -198,99 +254,55 @@ final class Journal {
     }
 }
 
-// Mutable parser state is protected by scanLock; scans never overlap.
 final class LocalStore: @unchecked Sendable {
     private let scanLock = NSLock()
-    let home: URL
-    private var journals = [String: Journal]()
-    private var signatures = [String: String]()
-    private var inodes = [String: String]()
-    init(home: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")) { self.home = home }
+    let harnesses: [any UsageHarness]
+    init(paths: LocalPaths = .standard) {
+        harnesses = [CodexHarness(home: paths.codex), ClaudeHarness(paths: paths), OpenCodeHarness(database: paths.openCodeDB)]
+    }
+    var quotaClients: [Client] { harnesses.filter { $0.quotaRefresh != nil }.map(\.client) }
+
     func scan(now: Date = Date()) -> Snapshot {
         scanLock.lock(); defer { scanLock.unlock() }
-        let fm = FileManager.default
         let cutoff = now.addingTimeInterval(-7 * 86400)
         var result = Snapshot()
-        var files = [(URL, Date, Int, String)]()
-        for name in ["sessions", "archived_sessions"] {
-            let root = home.appendingPathComponent(name)
-            guard fm.fileExists(atPath: root.path) else { if name == "sessions" { result.errors += 1 }; continue }
-            guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .fileResourceIdentifierKey], options: [.skipsHiddenFiles], errorHandler: { _, _ in result.errors += 1; return true }) else { result.errors += 1; continue }
-            for case let url as URL in enumerator where url.pathExtension == "jsonl" {
-                guard let v = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .fileResourceIdentifierKey]), v.isRegularFile == true else { continue }
-                files.append((url, v.contentModificationDate ?? .distantPast, v.fileSize ?? 0, String(describing: v.fileResourceIdentifier)))
-            }
-        }
-        let newest = files.max { $0.1 < $1.1 }?.0.path
-        let eligible = files.filter { $0.1 >= cutoff || $0.0.path == newest }
-        let paths = Set(eligible.map { $0.0.path })
-        journals = journals.filter { paths.contains($0.key) }
-        for (url, modified, size, inode) in eligible {
-            let path = url.path
-            let signature = "\(modified.timeIntervalSince1970):\(size):\(inode)"
-            if let old = signatures[path], old != signature, let j = journals[path], (UInt64(size) <= j.offset || inodes[path] != inode) { journals.removeValue(forKey: path) }
-            if signatures[path] != signature || journals[path] == nil {
-                let journal = journals[path] ?? Journal(id: url.deletingPathExtension().lastPathComponent)
-                do { try journal.read(url, cutoff: cutoff); journals[path] = journal; signatures[path] = signature; inodes[path] = inode }
-                catch { result.errors += 1 }
-            }
-        }
-        var limits = [String: Limit]()
-        var seen = Set<String>()
         var events = [UsageEvent]()
-        for journal in journals.values {
-            for limit in journal.limits.values where limits[limit.id].map({ $0.observed < limit.observed }) ?? true { limits[limit.id] = limit }
-            result.errors += journal.malformed
-            for event in journal.hasModern ? journal.modern : journal.legacy where event.date >= cutoff && seen.insert(event.key).inserted { events.append(event) }
+        var titles = [Client: [String: String]]()
+        for harness in harnesses {
+            let sample = harness.scan(since: cutoff, now: now)
+            if harness.quotaRefresh != nil { result.accounts[harness.client] = sample.account }
+            titles[harness.client] = sample.titles
+            events.append(contentsOf: sample.events)
+            result.errors += sample.errors
+            result.fileCount += sample.files
         }
-        var names = [String: String]()
-        if let data = try? Data(contentsOf: home.appendingPathComponent("session_index.jsonl")) {
-            for line in data.split(separator: 10) {
-                if let x = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any], let id = x["id"] as? String, let name = x["thread_name"] as? String { names[id] = name }
-            }
-        }
-        // SQLite is opened read-only and only the chat id/title columns are selected.
-        if let entries = try? fm.contentsOfDirectory(at: home, includingPropertiesForKeys: nil) {
-            let databases = entries.filter { $0.lastPathComponent.hasPrefix("state_") && $0.pathExtension == "sqlite" }
-                .sorted { $0.lastPathComponent.compare($1.lastPathComponent, options: .numeric) == .orderedDescending }
-            if let dbURL = databases.first {
-                var db: OpaquePointer?
-                if sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK {
-                    sqlite3_busy_timeout(db, 100)
-                    var statement: OpaquePointer?
-                    let queries = ["SELECT id, COALESCE(NULLIF(name, ''), title) FROM threads", "SELECT id, title FROM threads"]
-                    for query in queries {
-                        if sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK { break }
-                        sqlite3_finalize(statement); statement = nil
-                    }
-                    if let statement {
-                        while sqlite3_step(statement) == SQLITE_ROW {
-                            if let id = sqlite3_column_text(statement, 0), let title = sqlite3_column_text(statement, 1) {
-                                let value = String(cString: title)
-                                if !value.isEmpty { names[String(cString: id)] = String(value.prefix(200)) }
-                            }
-                        }
-                        sqlite3_finalize(statement)
-                    }
-                }
-                if let db { sqlite3_close(db) }
-            }
-        }
+        let chats = Dictionary(grouping: events.filter { $0.date <= now }) { $0.client.rawValue + ":" + $0.session }
         func ranked(since: Date) -> [SessionUsage] {
-            var totals = [String: Usage]()
-            for e in events where e.date >= since && e.date <= now { totals[e.session] = (totals[e.session] ?? Usage()) + e.usage }
-            return totals.map { SessionUsage(id: $0.key, name: names[$0.key] ?? "Chat \($0.key.prefix(8))", usage: $0.value) }.sorted { $0.usage.total == $1.usage.total ? $0.id < $1.id : $0.usage.total > $1.usage.total }
+            chats.values.compactMap { chat -> SessionUsage? in
+                let records = chat.filter { $0.date >= since && $0.usage.total > 0 }.sorted {
+                    $0.date == $1.date ? $0.key < $1.key : $0.date < $1.date
+                }
+                guard let first = records.first else { return nil }
+                var usage = Usage(), stripes = [Stripe]()
+                for record in records {
+                    usage = usage + record.usage
+                    if stripes.last?.tone == record.tone {
+                        stripes[stripes.count - 1].tokens += record.usage.total
+                    } else { stripes.append(Stripe(tone: record.tone, tokens: record.usage.total)) }
+                }
+                return SessionUsage(client: first.client, session: first.session, stripes: stripes,
+                                    name: titles[first.client]?[first.session] ?? "Chat \(first.session.prefix(8))", usage: usage)
+            }.sorted { $0.usage.total == $1.usage.total ? $0.id < $1.id : $0.usage.total > $1.usage.total }
         }
-        result.limits = Array(limits.values).sorted { $0.id < $1.id }
         result.day = ranked(since: now.addingTimeInterval(-86400)); result.week = ranked(since: cutoff)
-        result.fileCount = journals.count; result.scannedAt = now
+        result.scannedAt = now
         return result
     }
 }
 
 func preferredLimit(_ limits: [Limit]) -> Limit? {
-    let codex = limits.filter { $0.id.hasPrefix("codex:") }
-    return (codex.isEmpty ? limits : codex).max { $0.minutes < $1.minutes }
+    let primary = limits.filter(\.primaryGroup)
+    return (primary.isEmpty ? limits : primary).max { $0.minutes < $1.minutes }
 }
 func compactNumber(_ number: Int64) -> String {
     if number >= 1_000_000 { return String(format: "%.1fM", Double(number) / 1_000_000) }
